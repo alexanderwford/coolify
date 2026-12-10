@@ -486,16 +486,16 @@ it('scans application images with a fixed number of remote commands and keeps th
 
     $containers = "{$app->uuid}#{$app->uuid}:v2";
     $images = implode("\n", [
-        "{$app->uuid}#v1#2026-01-01 00:00:00 +0000 UTC",
-        "{$app->uuid}#v2#2026-01-02 00:00:00 +0000 UTC",
-        "{$app->uuid}#v3#2026-01-03 00:00:00 +0000 UTC",
-        "{$app->uuid}#v4#2026-01-04 00:00:00 +0000 UTC",
-        "{$app->uuid}#pr-7#2026-01-05 00:00:00 +0000 UTC",
-        "{$app->uuid}#v1-build#2026-01-01 00:00:00 +0000 UTC",
-        "{$app->uuid}#v2-build#2026-01-02 00:00:00 +0000 UTC",
-        "{$app->uuid}#v4-build#2026-01-04 00:00:00 +0000 UTC",
-        "{$app->uuid}_web#v1#2026-01-01 00:00:00 +0000 UTC",
-        "{$app->uuid}/other#v1#2026-01-01 00:00:00 +0000 UTC",
+        "{$app->uuid}#v1#<none>#2026-01-01 00:00:00 +0000 UTC",
+        "{$app->uuid}#v2#<none>#2026-01-02 00:00:00 +0000 UTC",
+        "{$app->uuid}#v3#<none>#2026-01-03 00:00:00 +0000 UTC",
+        "{$app->uuid}#v4#<none>#2026-01-04 00:00:00 +0000 UTC",
+        "{$app->uuid}#pr-7#<none>#2026-01-05 00:00:00 +0000 UTC",
+        "{$app->uuid}#v1-build#<none>#2026-01-01 00:00:00 +0000 UTC",
+        "{$app->uuid}#v2-build#<none>#2026-01-02 00:00:00 +0000 UTC",
+        "{$app->uuid}#v4-build#<none>#2026-01-04 00:00:00 +0000 UTC",
+        "{$app->uuid}_web#v1#<none>#2026-01-01 00:00:00 +0000 UTC",
+        "{$app->uuid}/other#v1#<none>#2026-01-01 00:00:00 +0000 UTC",
     ]);
 
     $commands = collect();
@@ -505,7 +505,7 @@ it('scans application images with a fixed number of remote commands and keeps th
 
         return match (true) {
             str_contains($command, 'docker ps -a --format') => Process::result(output: $containers),
-            str_contains($command, "docker images --format '{{.Repository}}#") => Process::result(output: $images),
+            str_contains($command, "docker images --digests --format '{{.Repository}}#") => Process::result(output: $images),
             default => Process::result(output: ''),
         };
     });
@@ -513,7 +513,7 @@ it('scans application images with a fixed number of remote commands and keeps th
     CleanupDocker::run($server);
 
     $applicationScanCommands = $commands->filter(fn (string $command) => str_contains($command, 'docker ps -a --format')
-        || str_contains($command, "docker images --format '{{.Repository}}#")
+        || str_contains($command, "docker images --digests --format '{{.Repository}}#")
         || str_contains($command, 'docker inspect --format=')
         || str_contains($command, "--filter reference='"));
     $removals = $commands->filter(fn (string $command) => str_contains($command, 'docker rmi \''))->values();
@@ -786,7 +786,7 @@ it('cleans after a stop while a deployment is running on the server, but keeps t
  * removal commands.
  *
  * @param  array<int, string>  $containers  name#image lines
- * @param  array<int, string>  $images  repository#tag#created lines
+ * @param  array<int, string>  $images  repository#tag#digest#created lines
  * @return Collection<int, string>
  */
 function dockerCleanupImageRemovals(Server $server, array $containers, array $images): Collection
@@ -798,7 +798,7 @@ function dockerCleanupImageRemovals(Server $server, array $containers, array $im
 
         return match (true) {
             str_contains($command, 'docker ps -a --format') => Process::result(output: implode("\n", $containers)),
-            str_contains($command, "docker images --format '{{.Repository}}#") => Process::result(output: implode("\n", $images)),
+            str_contains($command, "docker images --digests --format '{{.Repository}}#") => Process::result(output: implode("\n", $images)),
             default => Process::result(output: ''),
         };
     });
@@ -821,6 +821,28 @@ function dockerCleanupApplication(Server $server): Application
     ]);
 }
 
+it('applies the retention to the images of an application that pulls its image by digest', function () {
+    $server = dockerCleanupReachableServer();
+    $app = dockerCleanupApplication($server);
+    $app->update(['docker_registry_image_name' => 'ghcr.io/acme/engine', 'docker_registry_image_tag' => 'sha256-'.str_repeat('c', 64)]);
+    $app->settings()->update(['docker_images_to_keep' => 1]);
+
+    [$oldest, $older, $current] = array_map(fn (string $hex) => 'sha256:'.str_repeat($hex, 64), ['a', 'b', 'c']);
+
+    $removals = dockerCleanupImageRemovals($server, ["{$app->uuid}-123456789#ghcr.io/acme/engine@{$current}"], [
+        "ghcr.io/acme/engine#<none>#{$oldest}#2026-01-01 00:00:00 +0000 UTC",
+        "ghcr.io/acme/engine#<none>#{$older}#2026-01-02 00:00:00 +0000 UTC",
+        "ghcr.io/acme/engine#<none>#{$current}#2026-01-03 00:00:00 +0000 UTC",
+        "ghcr.io/acme/engine#<none>#<none>#2026-01-01 00:00:00 +0000 UTC",
+    ]);
+
+    expect($removals)->toHaveCount(1)
+        ->and($removals->first())->toContain("'ghcr.io/acme/engine@{$oldest}'")
+        ->not->toContain("@{$older}")
+        ->not->toContain("@{$current}")
+        ->not->toContain('<none>');
+});
+
 it('keeps the images of each Docker Compose service separately, so a new build of one service does not remove the build of another', function () {
     $server = dockerCleanupReachableServer();
     $app = dockerCleanupApplication($server);
@@ -830,9 +852,9 @@ it('keeps the images of each Docker Compose service separately, so a new build o
     $images = [];
     foreach (['web', 'api', 'worker'] as $service) {
         $containers[] = "{$service}-{$app->uuid}-123456789#{$app->uuid}_{$service}:old";
-        $images[] = "{$app->uuid}_{$service}#oldest#2026-01-01 00:00:00 +0000 UTC";
-        $images[] = "{$app->uuid}_{$service}#old#2026-01-02 00:00:00 +0000 UTC";
-        $images[] = "{$app->uuid}_{$service}#new#2026-01-03 00:00:00 +0000 UTC";
+        $images[] = "{$app->uuid}_{$service}#oldest#<none>#2026-01-01 00:00:00 +0000 UTC";
+        $images[] = "{$app->uuid}_{$service}#old#<none>#2026-01-02 00:00:00 +0000 UTC";
+        $images[] = "{$app->uuid}_{$service}#new#<none>#2026-01-03 00:00:00 +0000 UTC";
     }
 
     $removals = dockerCleanupImageRemovals($server, $containers, $images);
@@ -858,9 +880,9 @@ it('keeps the images of an application while it deploys, because its new images 
     ]);
 
     $removals = dockerCleanupImageRemovals($server, [], [
-        "{$deploying->uuid}_api#new#2026-01-03 00:00:00 +0000 UTC",
-        "{$deploying->uuid}#new#2026-01-03 00:00:00 +0000 UTC",
-        "{$idle->uuid}#old#2026-01-01 00:00:00 +0000 UTC",
+        "{$deploying->uuid}_api#new#<none>#2026-01-03 00:00:00 +0000 UTC",
+        "{$deploying->uuid}#new#<none>#2026-01-03 00:00:00 +0000 UTC",
+        "{$idle->uuid}#old#<none>#2026-01-01 00:00:00 +0000 UTC",
     ]);
 
     expect($removals)->toHaveCount(1)

@@ -375,16 +375,22 @@ class CleanupDocker implements ShouldBeUnique
             ->map(fn (string $line) => array_pad(explode('#', $line, 2), 2, '')[1])
             ->unique();
 
-        $serverImages = collect(explode("\n", $this->runRemoteCommand("docker images --format '{{.Repository}}#{{.Tag}}#{{.CreatedAt}}' 2>/dev/null || true", $server) ?? ''))
+        // An image pulled by digest (a docker_registry_image_tag such as sha256-<hex>) has no tag
+        // and is not dangling: its containers reference repo@digest, so the digest takes the
+        // place of the tag. Without this, every deployment of such an application leaves its
+        // previous image on the server for ever, because the generic prune skips application
+        // repositories too.
+        $serverImages = collect(explode("\n", $this->runRemoteCommand("docker images --digests --format '{{.Repository}}#{{.Tag}}#{{.Digest}}#{{.CreatedAt}}' 2>/dev/null || true", $server) ?? ''))
             ->filter()
             ->map(function (string $line) {
-                [$repository, $tag, $createdAt] = array_pad(explode('#', $line, 3), 3, '');
+                [$repository, $tag, $digest, $createdAt] = array_pad(explode('#', $line, 4), 4, '');
+                $byDigest = ($tag === '' || $tag === '<none>') && str_starts_with($digest, 'sha256:');
 
                 return [
                     'repository' => $repository,
-                    'tag' => $tag,
+                    'tag' => $byDigest ? $digest : $tag,
                     'created_at' => $createdAt,
-                    'image_ref' => "{$repository}:{$tag}",
+                    'image_ref' => $byDigest ? "{$repository}@{$digest}" : "{$repository}:{$tag}",
                 ];
             })
             ->filter(fn ($image) => $image['tag'] !== '' && $image['tag'] !== '<none>');
